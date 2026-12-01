@@ -135,111 +135,51 @@ Response `201 Created`:
 ### Tables
 - **users:** id, name, email (unique), password_hash, created_at.
 - **events:** id, name, venue, starts_at, on_sale_at.
-- **seats:** one row per seat for each event: id, event_id, section, row_label, seat_number, price_cents, status (`available`, `held` or `sold`), held_by, held_until.
-- **orders:** id, user_id, event_id, total_cents, status (`pending`, `paid` or `failed`), idempotency_key (unique), created_at.
+- **holds:** id (for example `h_8f3a`), user_id, event_id, status (`active`, `paid` or `released`), expires_at, created_at. One row each time a user holds seats. This is the `holdId` the API returns and the user later pays for.
+- **seats:** one row for each seat of each event: id, event_id, section, row_label, seat_number, price_cents, status (`available`, `held` or `sold`), hold_id (the hold currently on the seat, empty when none).
+- **orders:** id, user_id, event_id, hold_id (unique), total_cents, status (`pending`, `paid` or `failed`), idempotency_key (unique), created_at.
 - **tickets:** id, order_id, seat_id (unique). One row for each seat that was sold.
 
 ### Relationships
-- One user has many orders (one-to-many).
-- One event has many seats (one-to-many) and many orders (one-to-many).
+- One user has many holds and many orders (one-to-many).
+- One event has many seats, holds and orders (one-to-many).
+- One hold covers one or more seats (one-to-many), and a seat is on at most one hold at a time.
+- One hold leads to at most one order. The `UNIQUE` rule on `orders.hold_id` means a hold can only be paid for once.
 - One order has many tickets (one-to-many).
-- Each seat has at most one ticket: the `UNIQUE` rule on `tickets.seat_id` makes this one-to-one at most. A seat can be held by one user at a time through `held_by`.
-- `tickets` connects orders and seats, so an order can cover several seats while each seat can only ever belong to one order.
+- Each seat has at most one ticket. The `UNIQUE` rule on `tickets.seat_id` guarantees it.
+- `tickets` links orders and seats: an order can cover several seats, but each seat can only ever belong to one order.
 
-### CREATE TABLE statements (SQLite)
+A seat moves through three states: `available`, then `held` (while a hold is active), then `sold`. A held seat goes back to `available` if the hold is released or expires.
 
-```sql
-PRAGMA foreign_keys = ON;
-
-CREATE TABLE users (
-  id            INTEGER PRIMARY KEY,
-  name          VARCHAR(100) NOT NULL,
-  email         VARCHAR(255) NOT NULL UNIQUE,
-  password_hash VARCHAR(255) NOT NULL,
-  created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE events (
-  id         INTEGER PRIMARY KEY,
-  name       VARCHAR(200) NOT NULL,
-  venue      VARCHAR(200) NOT NULL,
-  starts_at  TEXT NOT NULL,
-  on_sale_at TEXT NOT NULL
-);
-
-CREATE TABLE seats (
-  id          INTEGER PRIMARY KEY,
-  event_id    INTEGER NOT NULL,
-  section     VARCHAR(20) NOT NULL,
-  row_label   VARCHAR(10) NOT NULL,
-  seat_number INTEGER NOT NULL,
-  price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
-  status      VARCHAR(10) NOT NULL DEFAULT 'available'
-              CHECK (status IN ('available', 'held', 'sold')),
-  held_by     INTEGER,
-  held_until  TEXT,
-  FOREIGN KEY (event_id) REFERENCES events(id),
-  FOREIGN KEY (held_by)  REFERENCES users(id),
-  UNIQUE (event_id, section, row_label, seat_number)
-);
-
-CREATE TABLE orders (
-  id              INTEGER PRIMARY KEY,
-  user_id         INTEGER NOT NULL,
-  event_id        INTEGER NOT NULL,
-  total_cents     INTEGER NOT NULL CHECK (total_cents >= 0),
-  status          VARCHAR(10) NOT NULL DEFAULT 'pending'
-                  CHECK (status IN ('pending', 'paid', 'failed')),
-  idempotency_key VARCHAR(64) NOT NULL UNIQUE,
-  created_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (user_id)  REFERENCES users(id),
-  FOREIGN KEY (event_id) REFERENCES events(id)
-);
-
-CREATE TABLE tickets (
-  id       INTEGER PRIMARY KEY,
-  order_id INTEGER NOT NULL,
-  seat_id  INTEGER NOT NULL UNIQUE,
-  FOREIGN KEY (order_id) REFERENCES orders(id),
-  FOREIGN KEY (seat_id)  REFERENCES seats(id)
-);
-
-CREATE INDEX idx_seats_event_status ON seats (event_id, status);
-CREATE INDEX idx_orders_user ON orders (user_id, created_at DESC);
-```
-
-The index on `seats (event_id, status)` makes the seat map fast, and the index on `orders (user_id, created_at DESC)` makes "my tickets" fast.
+Two indexes keep the busiest queries fast: `seats (event_id, status)` for the seat map, and `orders (user_id, created_at DESC)` for "my tickets". The full `CREATE TABLE` statements are in **Appendix A** at the end of this document.
 
 ## 5. How the design prevents two people buying the same seat
 
-Double-booking is stopped in several layers, and the database is the final judge at every layer.
+Double-booking is stopped in layers, and the database makes the final decision at each one.
 
-**1. Holding a seat is one atomic update.** The app does not first check whether the seat is free and then update it, because two people could both pass that check at the same moment. Instead, one SQL statement does both in a single step:
+**1. Holding seats is one all-or-nothing transaction.** The app never checks that a seat is free and then updates it in a second step, because two people could both pass the check at the same moment. For each seat it runs one conditional update that checks and changes the seat in a single step:
 
 ```sql
 UPDATE seats
-SET status = 'held',
-    held_by = :user_id,
-    held_until = datetime('now', '+5 minutes')
+SET status = 'held', hold_id = :hold_id
 WHERE id = :seat_id
   AND (status = 'available'
-       OR (status = 'held' AND held_until < datetime('now')));
+       OR (status = 'held' AND hold_id IN (
+             SELECT id FROM holds
+             WHERE status = 'released' OR expires_at < datetime('now'))));
 ```
 
-The database locks the seat's row while it updates it, so two simultaneous requests are handled one after the other. The first changes 1 row and wins. The second finds the seat already held, changes **0 rows**, and the app answers `409 Conflict`. Seats that are still held, or already sold, can never be taken.
+The steps run inside one transaction: insert the `holds` row, run the update for every requested seat, and count the rows changed. If every seat changed 1 row, the transaction is committed. If any seat changed 0 rows (someone else got it first), the whole transaction is rolled back, no seats stay held, and the user gets `409 Conflict`. The database locks a seat's row while it is updated, so two simultaneous requests are handled one after the other: the first changes 1 row and wins, and the second finds the seat already held and changes 0 rows.
 
-**2. Holds expire.** A hold lasts 5 minutes (`held_until`). Once it passes, the seat can be held by someone else, and a background worker also releases expired holds so the seat map stays accurate. When a user starts paying, the hold is extended by a couple of minutes so it cannot expire halfway through the payment. If the payment fails, the seats are released.
+**2. Holds expire.** Each hold has an `expires_at` time 5 minutes ahead. After it passes (or the hold is released), the condition above lets someone else take the seat, and a background worker marks old holds as released to keep the seat map accurate. When a user starts paying, the hold is extended by 2 minutes so it cannot expire halfway through the payment. If the payment fails, the hold is released.
 
-**3. The purchase is one transaction.** Finishing an order runs as a single all-or-nothing transaction: check that the seats are still held by this user and not expired, insert the order, insert one ticket per seat, and set the seats to `sold`. If any step fails, everything is rolled back.
+**3. The purchase is one transaction.** Finishing an order runs as one all-or-nothing transaction: check that the hold is `active`, belongs to this user and has not expired (in PostgreSQL this check uses `SELECT ... FOR UPDATE`, which locks the hold's row), insert the order, insert one ticket for each seat, set the seats to `sold` and mark the hold `paid`. If any step fails, everything is rolled back.
 
-**4. A database constraint is the safety net.** `tickets.seat_id` is `UNIQUE`. Even if there were a bug in the code, the database would refuse to create a second ticket for the same seat, and the whole transaction would roll back. I tested this: the second insert fails with a "UNIQUE constraint failed" error.
+**4. Database constraints are the safety net.** Even if the application code had a bug, the database refuses duplicates: `tickets.seat_id` is `UNIQUE` (a seat can never get a second ticket), `orders.hold_id` is `UNIQUE` (a hold can never be paid twice) and `orders.idempotency_key` is `UNIQUE` (a retried or double-clicked payment is recognised as the same purchase and charged once).
 
-**5. No double charging.** Each purchase attempt has an `idempotency_key`, which is `UNIQUE` in `orders`. If a user double-clicks "Pay" or the network retries the request, the second attempt is recognised as the same purchase and is not charged again.
+**5. The cache never decides.** The seat map shown to users may come from a cache that is a second or two old. It is only used for display, never to decide whether a seat is free. Only the database decides, at the moment of the hold.
 
-**6. The cache never decides.** The seat map shown to users can come from a cache that is a second or two old, which is fine for display. But the cache is never used to decide whether a seat is free. Only the database does that, at the moment of the hold.
-
-**Example:** Amina and Brian both click seat A-1-1 in the same instant. The database processes one update first, so Amina gets `201 Created` and Brian gets `409 SEAT_TAKEN`, so he picks another seat. Nobody is charged for a seat they did not get.
-
+**Example:** Amina and Brian both click seat A-1-1 in the same instant. The database handles one update first, so Amina gets `201 Created` and Brian gets `409 SEAT_TAKEN` and picks another seat. Nobody is charged for a seat they did not get.
 ## 6. Architecture
 
 ```
@@ -322,3 +262,78 @@ Not drawn: the app servers call an external **payment provider** to take payment
 2. **Hold time of 5 minutes: fewer failed payments vs seats tied up.** A longer hold gives people time to pay, but it locks seats that nobody may end up buying, which slows the sale. A shorter hold frees seats faster but rushes users. Five minutes is a middle choice.
 3. **Cached seat map: speed vs accuracy.** The cached seat map can show a seat as free for a second or two after it was taken, so a user may click it and get a `409`. We accept this because the database makes the real decision, and the cache saves the database from thousands of reads per second.
 4. **One primary database: correctness vs write scaling.** Having one place that decides each seat keeps the design simple and correct, but all writes go through one machine. The waiting room keeps the load within what it can handle, and if needed later we could split events across several databases.
+
+## Appendix A: CREATE TABLE statements (SQLite)
+
+```sql
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE users (
+  id            INTEGER PRIMARY KEY,
+  name          VARCHAR(100) NOT NULL,
+  email         VARCHAR(255) NOT NULL UNIQUE,
+  password_hash VARCHAR(255) NOT NULL,
+  created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE events (
+  id         INTEGER PRIMARY KEY,
+  name       VARCHAR(200) NOT NULL,
+  venue      VARCHAR(200) NOT NULL,
+  starts_at  TEXT NOT NULL,
+  on_sale_at TEXT NOT NULL
+);
+
+CREATE TABLE holds (
+  id         VARCHAR(20) PRIMARY KEY,
+  user_id    INTEGER NOT NULL,
+  event_id   INTEGER NOT NULL,
+  status     VARCHAR(10) NOT NULL DEFAULT 'active'
+             CHECK (status IN ('active', 'paid', 'released')),
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id)  REFERENCES users(id),
+  FOREIGN KEY (event_id) REFERENCES events(id)
+);
+
+CREATE TABLE seats (
+  id          INTEGER PRIMARY KEY,
+  event_id    INTEGER NOT NULL,
+  section     VARCHAR(20) NOT NULL,
+  row_label   VARCHAR(10) NOT NULL,
+  seat_number INTEGER NOT NULL,
+  price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+  status      VARCHAR(10) NOT NULL DEFAULT 'available'
+              CHECK (status IN ('available', 'held', 'sold')),
+  hold_id     VARCHAR(20),
+  FOREIGN KEY (event_id) REFERENCES events(id),
+  FOREIGN KEY (hold_id)  REFERENCES holds(id),
+  UNIQUE (event_id, section, row_label, seat_number)
+);
+
+CREATE TABLE orders (
+  id              INTEGER PRIMARY KEY,
+  user_id         INTEGER NOT NULL,
+  event_id        INTEGER NOT NULL,
+  hold_id         VARCHAR(20) NOT NULL UNIQUE,
+  total_cents     INTEGER NOT NULL CHECK (total_cents >= 0),
+  status          VARCHAR(10) NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending', 'paid', 'failed')),
+  idempotency_key VARCHAR(64) NOT NULL UNIQUE,
+  created_at      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (user_id)  REFERENCES users(id),
+  FOREIGN KEY (event_id) REFERENCES events(id),
+  FOREIGN KEY (hold_id)  REFERENCES holds(id)
+);
+
+CREATE TABLE tickets (
+  id       INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL,
+  seat_id  INTEGER NOT NULL UNIQUE,
+  FOREIGN KEY (order_id) REFERENCES orders(id),
+  FOREIGN KEY (seat_id)  REFERENCES seats(id)
+);
+
+CREATE INDEX idx_seats_event_status ON seats (event_id, status);
+CREATE INDEX idx_orders_user ON orders (user_id, created_at DESC);
+```
